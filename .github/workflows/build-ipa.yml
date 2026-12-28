@@ -1,0 +1,94 @@
+name: Build IPA / dylib
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-13
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Unpack project ZIP if present
+        run: |
+          set -e
+          ZIP=$(find . -maxdepth 2 -type f -iname '*.zip' | head -1 || true)
+          if [ -n "$ZIP" ]; then
+            echo "ZIP: $ZIP"
+            mkdir -p _ex
+            unzip -o "$ZIP" -d _ex
+            if [ -d _ex/ff-cheat-ipa ]; then
+              cp -a _ex/ff-cheat-ipa/. .
+            else
+              SRC=$(find _ex -name Makefile | head -1 | xargs dirname)
+              [ -n "$SRC" ] && cp -a "$SRC"/. .
+            fi
+          fi
+          test -f Makefile
+          test -f Tweak/Tweak.xm
+          ls -la
+
+      - name: Install Theos
+        run: |
+          set -e
+          export THEOS=$HOME/theos
+          if [ ! -d "$THEOS" ]; then
+            git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          fi
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          if [ ! -d "$THEOS/sdks" ] || [ -z "$(ls -A "$THEOS/sdks" 2>/dev/null)" ]; then
+            git clone --depth 1 https://github.com/theos/sdks.git "$THEOS/sdks" || true
+          fi
+          ls "$THEOS" | head
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer || true
+          xcodebuild -version || true
+
+      - name: Build tweak (dylib)
+        run: |
+          set -e
+          export THEOS="${THEOS:-$HOME/theos}"
+          export PATH="$THEOS/bin:$PATH"
+          make clean || true
+          make package FINALPACKAGE=1 || make
+          find . -name "*.dylib" 2>/dev/null
+          find .theos -type f 2>/dev/null | head -40
+          find packages -type f 2>/dev/null | head -20
+
+      - name: Collect artifacts
+        run: |
+          set -e
+          mkdir -p dist
+          DY=$(find . -name "FFCheat.dylib" 2>/dev/null | head -1)
+          if [ -z "$DY" ]; then
+            DY=$(find .theos -name "*.dylib" 2>/dev/null | head -1)
+          fi
+          if [ -n "$DY" ]; then
+            cp "$DY" dist/FFCheat.dylib
+          fi
+          DEB=$(find packages -name "*.deb" 2>/dev/null | head -1 || true)
+          [ -n "$DEB" ] && cp "$DEB" dist/ || true
+          cp -f inject_into_ipa.sh dist/ 2>/dev/null || true
+          cp -f FFCheat.plist dist/ 2>/dev/null || true
+          cp -f README.md dist/ 2>/dev/null || true
+          if [ -f FreeFire.ipa ] && [ -f dist/FFCheat.dylib ]; then
+            chmod +x dist/inject_into_ipa.sh || true
+            ./dist/inject_into_ipa.sh FreeFire.ipa dist/FFCheat.dylib || true
+            find . -name "FreeFire_FFCheat_*.ipa" -exec cp {} dist/ \; || true
+          fi
+          cd dist && zip -r ../FFCheat-IPA-artifacts.zip . && cd ..
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FFCheat-IPA
+          path: |
+            dist/**
+            FFCheat-IPA-artifacts.zip
+          if-no-files-found: error
